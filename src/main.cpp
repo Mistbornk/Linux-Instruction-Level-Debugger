@@ -1,8 +1,10 @@
+#include "sdb/blocking_output.hpp"
 #include "sdb/cli_options.hpp"
 #include "sdb/command_input.hpp"
 #include "sdb/debugger.hpp"
 #include <iostream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 int main(int argc, char *argv[]) {
   try {
@@ -19,6 +21,8 @@ int main(int argc, char *argv[]) {
       return 0;
     }
     sdb::CommandInput commands(options.command_file.value_or(""));
+    sdb::BlockingOutput output(std::cout, STDOUT_FILENO);
+    sdb::BlockingOutput errors(std::cerr, STDERR_FILENO);
     // Report stops promptly even when stdout is redirected.
     std::cout << std::unitbuf;
     sdb::Debugger debugger;

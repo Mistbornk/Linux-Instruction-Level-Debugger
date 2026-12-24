@@ -78,12 +78,6 @@ uint64_t Memory::auxiliary(uint64_t type) const {
   }
   throw std::runtime_error("cannot read process auxiliary vector");
 }
-bool Memory::mapped(uint64_t address) const {
-  const auto regions = mappings();
-  return std::any_of(regions.begin(), regions.end(), [&](const Region &region) {
-    return address >= region.start && address < region.end;
-  });
-}
 void Memory::require_executable(uint64_t address, size_t size) const {
   range(address, size);
   uint64_t cursor = address;
