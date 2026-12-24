@@ -10,6 +10,8 @@ void Debugger::reset() noexcept {
   points_.clear();
   base_ = 0;
   pending_signal_ = 0;
+  loading_ = false;
+  has_threads_ = false;
   syscall_number_.reset();
 }
 void Debugger::display() const {
@@ -19,6 +21,24 @@ void Debugger::display() const {
   } catch (const std::exception &error) {
     std::cout << "** disassembly unavailable: " << error.what() << '\n';
   }
+}
+void Debugger::run_to_entry(uint64_t entry) {
+  loading_ = true;
+  points_.add(entry);
+  Event event = advance(Resume::Continue);
+  // Shared-library constructors run first and may raise signals.
+  while (event.kind == Stop::Signal)
+    event = advance(Resume::Continue, event.signal);
+  if (event.kind != Stop::BreakpointTrap)
+    throw std::runtime_error("program stopped or exited before ELF entry");
+  auto regs = tracee_.registers();
+  if (regs.rip == 0 || regs.rip - 1 != entry)
+    throw std::runtime_error("unexpected trap before ELF entry");
+  points_.remove(0);
+  regs.rip = entry;
+  tracee_.registers(regs);
+  points_.clear();
+  loading_ = false;
 }
 void Debugger::load(const std::vector<std::string> &arguments) {
   if (tracee_.pid() > 0)
@@ -32,20 +52,8 @@ void Debugger::load(const std::vector<std::string> &arguments) {
     tracee_.launch(arguments); // fork and launch ptrace child process
     base_ = image.base(memory_);
     const uint64_t entry = image.entry(memory_);
-    auto regs = tracee_.registers();
-    if (regs.rip != entry) {
-      points_.add(entry);
-      Event event = tracee_.resume(Resume::Continue);
-      if (event.kind != Stop::BreakpointTrap)
-        throw std::runtime_error("program stopped or exited before ELF entry");
-      regs = tracee_.registers();
-      if (regs.rip == 0 || regs.rip - 1 != entry)
-        throw std::runtime_error("unexpected trap before ELF entry");
-      points_.remove(0);
-      regs.rip = entry;
-      tracee_.registers(regs);
-      points_.clear();
-    }
+    if (tracee_.registers().rip != entry)
+      run_to_entry(entry);
     std::cout << "** program '" << path << "' loaded. entry point: 0x"
               << std::hex << entry << std::dec << ".\n";
     display();
@@ -53,6 +61,56 @@ void Debugger::load(const std::vector<std::string> &arguments) {
     reset();
     throw;
   }
+}
+Event Debugger::advance(Resume mode, int signal) {
+  std::vector<uint64_t> suspended;
+  Event event = tracee_.resume(mode, signal);
+  for (;; event = tracee_.resume(mode)) {
+    switch (event.kind) {
+    case Stop::Fork:
+      try {
+        points_.erase_from_copy(event.child);
+      } catch (...) {
+        tracee_.release(event.child);
+        throw;
+      }
+      tracee_.release(event.child);
+      break;
+    case Stop::Vfork:
+      // The child borrows this address space until it execs or exits, while
+      // the parent is blocked, so no parent breakpoint can be missed.
+      suspended = points_.suspend();
+      tracee_.release(event.child);
+      break;
+    case Stop::VforkDone:
+      for (uint64_t site : suspended)
+        points_.enable(site);
+      suspended.clear();
+      break;
+    case Stop::Clone:
+      tracee_.release(event.child);
+      // An untraced thread that reaches an INT3 would kill the whole target.
+      // The temporary entry breakpoint is safe: only the main thread runs it.
+      if (!loading_ && !points_.all().empty())
+        throw std::runtime_error("target created a thread while breakpoints "
+                                 "are set; threads are not supported, session "
+                                 "closed (load again)");
+      if (!has_threads_)
+        std::cout << "** warning: target created a thread; only the main "
+                     "thread is traced and breakpoints are unavailable.\n";
+      has_threads_ = true;
+      break;
+    default:
+      return event;
+    }
+  }
+}
+bool Debugger::at_syscall_instruction(uint64_t address) const {
+  auto bytes = memory_.code(address, 2);
+  points_.overlay(address, bytes);
+  return bytes == std::vector<uint8_t>{0x0f, 0x05} || // syscall
+         bytes == std::vector<uint8_t>{0x0f, 0x34} || // sysenter
+         bytes == std::vector<uint8_t>{0xcd, 0x80};   // int 0x80
 }
 void Debugger::run(Resume mode) {
   tracee_.require_stopped();
@@ -64,18 +122,20 @@ void Debugger::run(Resume mode) {
   try {
     Event event;
     if (points_.installed(site)) {
+      // Step off the breakpoint and reinsert it before running further. When
+      // the next stop is a syscall boundary anyway, observe it directly:
+      // stepping over the syscall would lose its entry and exit stops.
+      const bool at_boundary =
+          mode == Resume::Syscall &&
+          (syscall_number_ || at_syscall_instruction(site));
       points_.disable(site);
-      // For syscall mode, observe entry directly instead of stepping over
-      // the entire syscall and silently losing its entry/exit stops.
-      auto first_mode =
-          mode == Resume::Syscall ? Resume::Syscall : Resume::Step;
-      event = tracee_.resume(first_mode, signal);
+      event = advance(at_boundary ? Resume::Syscall : Resume::Step, signal);
       if (tracee_.state() == State::Stopped && event.kind != Stop::Exec)
         points_.enable(site);
-      if (mode == Resume::Continue && event.kind == Stop::Step)
-        event = tracee_.resume(Resume::Continue);
+      if (mode != Resume::Step && event.kind == Stop::Step)
+        event = advance(mode);
     } else
-      event = tracee_.resume(mode, signal);
+      event = advance(mode, signal);
     report(event);
   } catch (...) {
     // A failed resume/reinsertion cannot leave a half-displaced breakpoint.
@@ -173,6 +233,9 @@ bool Debugger::execute(const Command &command) {
     } else if (name == "break" || name == "breakrva") {
       arity(1);
       tracee_.require_stopped();
+      if (has_threads_)
+        throw std::runtime_error(
+            "breakpoints are unavailable after the target created a thread");
       uint64_t address = number(args[0]);
       if (name == "breakrva") {
         if (address > UINT64_MAX - base_)

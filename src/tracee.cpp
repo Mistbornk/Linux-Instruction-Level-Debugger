@@ -21,11 +21,11 @@ long checked(__ptrace_request request, pid_t pid, void *addr, void *data) {
     fail("ptrace");
   return result;
 }
-int wait_status(pid_t pid) {
+int wait_status(pid_t pid, int options = 0) {
   int status = 0;
   pid_t result;
   do {
-    result = waitpid(pid, &status, 0);
+    result = waitpid(pid, &status, options);
   } while (result < 0 && errno == EINTR);
   if (result < 0)
     fail("waitpid");
@@ -118,7 +118,9 @@ void Tracee::launch(const std::vector<std::string> &arguments) {
     if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP)
       throw std::runtime_error("program did not reach exec stop");
     const auto options =
-        PTRACE_O_EXITKILL | PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC;
+        PTRACE_O_EXITKILL | PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC |
+        PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACEVFORKDONE |
+        PTRACE_O_TRACECLONE;
     checked(PTRACE_SETOPTIONS, pid_, nullptr,
             reinterpret_cast<void *>(static_cast<uintptr_t>(options)));
   } catch (...) {
@@ -128,17 +130,6 @@ void Tracee::launch(const std::vector<std::string> &arguments) {
 }
 Event Tracee::resume(Resume mode, int signal) {
   require_stopped();
-  bool syscall_step = false;
-  if (mode == Resume::Step) {
-    // Linux may report TRAP_BRKPT for a single-stepped SYSCALL. Do not
-    // mistake an actual INT3 or a user-generated SIGTRAP for that case.
-    auto regs = registers();
-    errno = 0;
-    long word = ptrace(PTRACE_PEEKTEXT, pid_,
-                       reinterpret_cast<void *>(regs.rip), nullptr);
-    if (word != -1 || errno == 0)
-      syscall_step = (word & 0xffff) == 0x050f;
-  }
   auto request = mode == Resume::Step       ? PTRACE_SINGLESTEP
                  : mode == Resume::Continue ? PTRACE_CONT
                                             : PTRACE_SYSCALL;
@@ -146,13 +137,13 @@ Event Tracee::resume(Resume mode, int signal) {
           reinterpret_cast<void *>(static_cast<intptr_t>(signal)));
   state_ = State::Running;
   try {
-    return wait(mode, syscall_step);
+    return wait(mode, signal != 0);
   } catch (...) {
     terminate();
     throw;
   }
 }
-Event Tracee::wait(Resume mode, bool syscall_step) {
+Event Tracee::wait(Resume mode, bool signal_injected) {
   int status = wait_status(pid_);
   if (WIFEXITED(status) || WIFSIGNALED(status)) {
     pid_ = -1;
@@ -165,8 +156,22 @@ Event Tracee::wait(Resume mode, bool syscall_step) {
     throw std::runtime_error("unexpected wait status");
   state_ = State::Stopped;
   int signal = WSTOPSIG(status);
-  if ((status >> 16) == PTRACE_EVENT_EXEC)
+  const int ptrace_event = status >> 16;
+  if (ptrace_event == PTRACE_EVENT_EXEC)
     return {Stop::Exec};
+  if (ptrace_event == PTRACE_EVENT_VFORK_DONE)
+    return {Stop::VforkDone};
+  if (ptrace_event == PTRACE_EVENT_FORK ||
+      ptrace_event == PTRACE_EVENT_VFORK ||
+      ptrace_event == PTRACE_EVENT_CLONE) {
+    unsigned long child = 0;
+    checked(PTRACE_GETEVENTMSG, pid_, nullptr, &child);
+    Event event{ptrace_event == PTRACE_EVENT_FORK    ? Stop::Fork
+                : ptrace_event == PTRACE_EVENT_VFORK ? Stop::Vfork
+                                                     : Stop::Clone};
+    event.child = static_cast<pid_t>(child);
+    return event;
+  }
   if (signal == (SIGTRAP | 0x80)) {
     __ptrace_syscall_info info{};
     checked(PTRACE_GET_SYSCALL_INFO, pid_,
@@ -180,10 +185,15 @@ Event Tracee::wait(Resume mode, bool syscall_step) {
   if (signal == SIGTRAP) {
     siginfo_t info{};
     checked(PTRACE_GETSIGINFO, pid_, nullptr, &info);
-    if (info.si_code == TRAP_TRACE ||
-        (mode == Resume::Step && syscall_step && info.si_code == TRAP_BRKPT))
+    // On x86 a completed step is TRAP_TRACE, or TRAP_BRKPT when the step ends
+    // at a syscall return. Entering the handler of an injected signal is
+    // reported by ptrace_notify, whose si_code is SIGTRAP itself.
+    if (mode == Resume::Step &&
+        (info.si_code == TRAP_TRACE || info.si_code == TRAP_BRKPT ||
+         (signal_injected && info.si_code == SIGTRAP)))
       return {Stop::Step};
-    if (info.si_code == TRAP_BRKPT || info.si_code == SI_KERNEL)
+    // INT3 is SI_KERNEL, so it is never confused with a completed step.
+    if (info.si_code == SI_KERNEL)
       return {Stop::BreakpointTrap, SIGTRAP};
   }
   return {Stop::Signal, signal};
@@ -213,6 +223,12 @@ std::optional<Event> Tracee::poll_exit() {
     return Event{Stop::Killed, WTERMSIG(status)};
   }
   throw std::runtime_error("unexpected unsolicited wait event");
+}
+void Tracee::release(pid_t child) {
+  // The parent's event can arrive before the new task reaches its first stop.
+  const int status = wait_status(child, __WALL);
+  if (WIFSTOPPED(status))
+    checked(PTRACE_DETACH, child, nullptr, nullptr);
 }
 void Tracee::terminate() noexcept {
   if (pid_ > 0) {

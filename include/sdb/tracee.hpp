@@ -17,7 +17,12 @@ enum class Stop {
   Step,
   SyscallEntry,
   SyscallExit,
-  Exec
+  Exec,
+  // The kernel auto-attaches the new task; release() it before resuming.
+  Fork,
+  Vfork,
+  VforkDone,
+  Clone
 };
 struct Event {
   Stop kind;
@@ -25,8 +30,9 @@ struct Event {
   int exit_code = 0;
   uint64_t syscall_number = 0;
   int64_t result = 0;
+  pid_t child = -1;
 };
-// Owns exactly one launched process. No attach or thread support in stage 1.
+// Owns exactly one launched process and traces only its main thread.
 class Tracee {
 public:
   ~Tracee();
@@ -35,6 +41,8 @@ public:
   Tracee &operator=(const Tracee &) = delete;
   void launch(const std::vector<std::string> &arguments);
   Event resume(Resume mode, int signal = 0);
+  // Detach a task reported by Fork, Vfork or Clone; it continues untraced.
+  void release(pid_t child);
   void terminate() noexcept;
   std::optional<Event> poll_exit();
   void require_stopped() const;
@@ -44,7 +52,7 @@ public:
   State state() const { return state_; }
 
 private:
-  Event wait(Resume mode, bool syscall_step = false);
+  Event wait(Resume mode, bool signal_injected);
   pid_t pid_ = -1;
   State state_ = State::Empty;
 };

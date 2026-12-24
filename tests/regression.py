@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise only stage-one commands using real Linux children and ptrace."""
+"""Exercise existing commands and their error paths using real Linux children and ptrace."""
 from pathlib import Path
 import os
 import re
@@ -41,6 +41,17 @@ class Regression(unittest.TestCase):
         subprocess.run(['gcc', '-O0', '-g', str(FIXTURES / 'input.c'),
                         '-o', str(target)], check=True)
         cls.targets['input'] = target
+        for case in range(1, 7):
+            target = cls.root / ('tasks' + str(case))
+            subprocess.run(['gcc', '-O0', '-g', '-no-pie', '-pthread', '-DCASE=' + str(case),
+                            str(FIXTURES / 'tasks.c'), '-o', str(target)], check=True)
+            cls.targets['tasks' + str(case)] = target
+        library = cls.root / 'libconstructor.so'
+        source = str(FIXTURES / 'constructor.c')
+        subprocess.run(['gcc', '-shared', '-fPIC', '-DLIBRARY', source, '-o', str(library)], check=True)
+        target = cls.root / 'constructor'
+        subprocess.run(['gcc', source, str(library), '-o', str(target)], check=True)
+        cls.targets['constructor'] = target
         cls.sym = {name: symbols(path) for name, path in cls.targets.items()}
 
     @classmethod
@@ -177,6 +188,98 @@ class Regression(unittest.TestCase):
         self.assertIn('enter a syscall(1)', out)
         self.assertIn('leave a syscall(1) = 8', out)
         self.assertIn('exit status 0', out)
+
+    def test_step_from_syscall_entry_does_not_inject_sigtrap(self):
+        out = self.run_session(self.targets['loop'], ['syscall', 'si', 'si', 'cont'])
+        self.assertEqual(out.count('single-step stop'), 2, out)
+        self.assertNotIn('signal', out)
+        self.assertIn('exit status 0', out)
+
+    def test_continue_from_syscall_entry_with_breakpoint_after_it(self):
+        site = format(self.sym['loop']['write_call'] + 2, 'x')
+        out = self.run_session(self.targets['loop'], ['break ' + site, 'syscall', 'cont', 'cont'])
+        self.assertIn('hit a breakpoint at 0x' + site, out)
+        self.assertNotIn('signal', out)
+        self.assertIn('exit status 0', out)
+
+    def test_syscall_mode_still_hits_breakpoints(self):
+        out = self.run_session(self.targets['loop'], [
+            'break ' + self.addr('loop', 'loop_body')] + ['syscall'] * 12 + ['cont'])
+        self.assertEqual(out.count('hit a breakpoint'), 10, out)
+        self.assertIn('enter a syscall(1)', out)
+        self.assertIn('leave a syscall(1) = 8', out)
+
+    def test_step_into_signal_handler_is_a_step(self):
+        out = self.run_session(self.targets['behavior1'], ['cont', 'si', 'cont'])
+        self.assertIn('single-step stop', out)
+        self.assertNotIn('stopped by signal 5', out)
+        self.assertIn('HANDLED=10', out)
+
+    def test_forked_child_does_not_inherit_breakpoints(self):
+        for fixture in ['tasks1', 'tasks2']:
+            with self.subTest(fixture=fixture):
+                # The parent may also stop for SIGCHLD, so allow spare resumes.
+                out = self.run_session(self.targets[fixture], [
+                    'break ' + self.addr(fixture, 'work'), 'cont', 'cont', 'cont', 'q'])
+                self.assertIn('CHILD signal=0 exit=7', out)
+                self.assertEqual(out.count('hit a breakpoint'), 1, out)
+                self.assertIn('PARENT work=7', out)
+
+    def test_threads_are_refused_instead_of_killed_by_a_breakpoint(self):
+        site = 'break ' + self.addr('tasks3', 'work')
+        out = self.run_session(self.targets['tasks3'], [
+            site, 'cont', 'info break', 'load ' + str(self.targets['loop']), 'cont'], 1)
+        self.assertIn('threads are not supported', out)
+        self.assertNotIn('terminated by signal', out)
+        self.assertIn('LOOP=10', out)
+
+    def test_threaded_target_runs_without_breakpoints(self):
+        out = self.run_session(self.targets['tasks3'], ['cont'])
+        self.assertIn('warning: target created a thread', out)
+        self.assertIn('JOINED', out)
+        self.assertIn('exit status 0', out)
+
+    def test_nonblocking_stdin_set_by_target(self):
+        proc = subprocess.Popen([SDB, str(self.targets['tasks4'])], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                start_new_session=True)
+        try:
+            proc.stdin.write('cont\n')
+            proc.stdin.flush()
+            output = ''
+            while 'stopped by signal' not in output:
+                line = proc.stdout.readline()
+                if not line: self.fail('debugger exited early: ' + output)
+                output += line
+            time.sleep(0.5)  # Let SDB reach an empty, now non-blocking stdin.
+            rest, _ = proc.communicate('cont\n', timeout=20)
+            output += rest
+        finally:
+            try: os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+            proc.wait()
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertIn('NONBLOCK', output)
+
+    def test_refused_write_keeps_the_session(self):
+        out = self.run_session(self.targets['tasks5'], [
+            'cont', 'break 10000000', 'info break', 'cont', 'cont'], 1)
+        self.assertIn('memory write failed', out)
+        self.assertIn('no breakpoints', out)
+        self.assertIn('MAPPED', out)
+        self.assertIn('exit status 0', out)
+
+    def test_delete_breakpoint_after_unmap(self):
+        out = self.run_session(self.targets['tasks6'], [
+            'cont', 'break 10000000', 'cont', 'cont', 'delete 0', 'info break', 'cont'])
+        self.assertIn('hit a breakpoint at 0x10000000', out)
+        self.assertIn('no breakpoints', out)
+        self.assertIn('MAPPED', out)
+
+    def test_signal_from_library_constructor_does_not_abort_load(self):
+        out = self.run_session(self.targets['constructor'], ['cont'])
+        self.assertIn('entry point', out)
+        self.assertIn('CONSTRUCTED=10', out)
 
     def test_signal_is_reported_then_forwarded(self):
         out = self.run_session(self.targets['behavior1'], ['cont', 'cont'])

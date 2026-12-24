@@ -13,8 +13,6 @@ public:
 private:
   uint64_t bias(const Memory &memory) const;
   Elf64_Ehdr header_{};
-  std::vector<Elf64_Phdr> segments_;
-  uint64_t inode_ = 0, first_page_ = 0, page_size_ = 0;
-  unsigned major_ = 0, minor_ = 0;
+  uint64_t first_page_ = 0, page_size_ = 0;
 };
 } // namespace sdb

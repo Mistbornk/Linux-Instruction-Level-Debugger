@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <limits>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <unistd.h>
 namespace sdb {
 namespace {
@@ -77,34 +76,21 @@ ElfImage::ElfImage(const std::string &path) {
       entry_is_code = true;
     first_page_ =
         std::min(first_page_, segment.p_vaddr - segment.p_vaddr % page_size_);
-    segments_.push_back(segment);
   }
   if (!entry_is_code)
     throw std::runtime_error("ELF entry is outside executable segments");
-  inode_ = stat.st_ino;
-  major_ = major(stat.st_dev);
-  minor_ = minor(stat.st_dev);
 }
 uint64_t ElfImage::bias(const Memory &memory) const {
-  const auto maps = memory.mappings();
-  // Match file identity and executable PT_LOAD file pages, not path substrings.
-  for (const auto &segment : segments_) {
-    if (!(segment.p_flags & PF_X) || !segment.p_filesz)
-      continue;
-    uint64_t offset = segment.p_offset - segment.p_offset % page_size_;
-    uint64_t address = segment.p_vaddr - segment.p_vaddr % page_size_;
-    for (const auto &region : maps) {
-      if (!region.executable || region.inode != inode_ ||
-          region.device_major != major_ || region.device_minor != minor_ ||
-          region.offset != offset || region.start < address)
-        continue;
-      uint64_t result = region.start - address;
-      if (header_.e_type == ET_EXEC && result != 0)
-        throw std::runtime_error("unexpected ET_EXEC load bias");
-      return result;
-    }
-  }
-  throw std::runtime_error("cannot match executable ELF load segment");
+  // The kernel publishes the relocated entry point, so no mapping has to be
+  // matched by device and inode; btrfs reports different devices for those.
+  const uint64_t entry = memory.auxiliary(AT_ENTRY);
+  if (memory.auxiliary(AT_PHNUM) != header_.e_phnum ||
+      entry < header_.e_entry || (entry - header_.e_entry) % page_size_)
+    throw std::runtime_error("running image does not match the ELF file");
+  const uint64_t result = entry - header_.e_entry;
+  if (header_.e_type == ET_EXEC && result != 0)
+    throw std::runtime_error("unexpected ET_EXEC load bias");
+  return result;
 }
 uint64_t ElfImage::entry(const Memory &memory) const {
   return add(bias(memory), header_.e_entry);
