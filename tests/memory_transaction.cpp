@@ -11,11 +11,11 @@ extern "C" ssize_t __real_pwrite(int, const void *, size_t, off_t);
 extern "C" ssize_t __wrap_pwrite(int fd, const void *data, size_t size,
                                  off_t offset) {
   ++calls;
-  if (mode == 3 || (mode == 1 && calls == 2) || (mode == 2 && calls == 1)) {
+  if ((mode == 3 && calls > 1) || (mode == 1 && calls == 2) || (mode == 2 && calls == 1)) {
     errno = EIO;
     return -1;
   }
-  if (mode == 1 && calls == 1 && size > 1)
+  if ((mode == 1 || mode == 3) && calls == 1 && size > 1)
     return __real_pwrite(fd, data, 1, offset);
   return __real_pwrite(fd, data, size, offset);
 }
@@ -39,6 +39,8 @@ int main(int argc, char **argv) {
     bool failed = false;
     try {
       points.add(site);
+    } catch (const sdb::MemoryCorruption &) {
+      throw std::runtime_error("a refused write was reported as corruption");
     } catch (const std::runtime_error &) {
       failed = true;
     }

@@ -1,6 +1,7 @@
 #include "sdb/command_input.hpp"
 #include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <system_error>
 #include <unistd.h>
 
@@ -32,6 +33,12 @@ CommandInput::Result CommandInput::read_line(std::string &line) {
     if (count < 0) {
       if (errno == EINTR)
         continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        // The target shares this open file and may have set O_NONBLOCK.
+        pollfd ready{fd_, POLLIN, 0};
+        if (poll(&ready, 1, -1) >= 0 || errno == EINTR)
+          continue;
+      }
       throw std::system_error(errno, std::generic_category(),
                               "read command input");
     }

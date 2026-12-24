@@ -44,11 +44,33 @@ void BreakpointManager::remove(unsigned id) {
   for (auto it = points_.begin(); it != points_.end(); ++it) {
     if (it->second.id != id)
       continue;
-    disable(it->first);
+    // The original byte belongs to code that no longer exists if the target
+    // unmapped or replaced it, so only an INT3 of ours is ever restored.
+    if (intact(it->first))
+      disable(it->first);
     points_.erase(it);
     return;
   }
   throw std::runtime_error("breakpoint does not exist");
+}
+bool BreakpointManager::intact(uint64_t address) const {
+  return memory_.mapped(address) && memory_.read(address, 1)[0] == 0xcc;
+}
+std::vector<uint64_t> BreakpointManager::suspend() {
+  std::vector<uint64_t> sites;
+  for (const auto &[site, point] : points_) {
+    if (point.installed && intact(site))
+      sites.push_back(site);
+  }
+  for (uint64_t site : sites)
+    disable(site);
+  return sites;
+}
+void BreakpointManager::erase_from_copy(pid_t child) const {
+  for (const auto &[site, point] : points_) {
+    if (point.installed && intact(site))
+      Memory::write_copy(child, site, point.original);
+  }
 }
 void BreakpointManager::overlay(uint64_t address,
                                 std::vector<uint8_t> &bytes) const {

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <elf.h>
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
@@ -27,15 +28,18 @@ void range(uint64_t address, size_t size) {
           static_cast<uint64_t>(std::numeric_limits<off_t>::max()) - address)
     throw std::runtime_error("invalid memory range");
 }
-void write_all(int fd, uint64_t address, const std::vector<uint8_t> &bytes) {
-  size_t done = 0;
+// Advances done past every byte that reached the target, even when throwing.
+void write_all(int fd, uint64_t address, const std::vector<uint8_t> &bytes,
+               size_t &done) {
   while (done < bytes.size()) {
     ssize_t n =
         pwrite(fd, bytes.data() + done, bytes.size() - done, address + done);
     if (n < 0 && errno == EINTR)
       continue;
     if (n <= 0)
-      throw std::runtime_error("memory write failed");
+      throw std::runtime_error(
+          "memory write failed: " +
+          std::string(n < 0 ? std::strerror(errno) : "no progress"));
     done += static_cast<size_t>(n);
   }
 }
@@ -49,14 +53,11 @@ std::vector<Region> Memory::mappings() const {
   std::string line;
   while (std::getline(file, line)) {
     Region region{};
-    char dash, colon;
+    char dash;
     std::string perms;
     std::istringstream stream(line);
-    if (!(stream >> std::hex >> region.start >> dash >> region.end >> perms >>
-          region.offset >> region.device_major >> colon >>
-          region.device_minor >> std::dec >> region.inode) ||
-        dash != '-' || colon != ':' || region.start >= region.end ||
-        perms.size() < 3)
+    if (!(stream >> std::hex >> region.start >> dash >> region.end >> perms) ||
+        dash != '-' || region.start >= region.end || perms.size() < 3)
       throw std::runtime_error("malformed process mapping");
     region.executable = perms[2] == 'x';
     result.push_back(region);
@@ -64,6 +65,24 @@ std::vector<Region> Memory::mappings() const {
   if (file.bad())
     throw std::runtime_error("process mapping read failed");
   return result;
+}
+uint64_t Memory::auxiliary(uint64_t type) const {
+  tracee_.require_stopped();
+  std::ifstream file("/proc/" + std::to_string(tracee_.pid()) + "/auxv",
+                     std::ios::binary);
+  Elf64_auxv_t entry{};
+  while (file.read(reinterpret_cast<char *>(&entry), sizeof(entry)) &&
+         entry.a_type != AT_NULL) {
+    if (entry.a_type == type)
+      return entry.a_un.a_val;
+  }
+  throw std::runtime_error("cannot read process auxiliary vector");
+}
+bool Memory::mapped(uint64_t address) const {
+  const auto regions = mappings();
+  return std::any_of(regions.begin(), regions.end(), [&](const Region &region) {
+    return address >= region.start && address < region.end;
+  });
 }
 void Memory::require_executable(uint64_t address, size_t size) const {
   range(address, size);
@@ -108,15 +127,24 @@ std::vector<uint8_t> Memory::code(uint64_t address, size_t maximum) const {
 void Memory::write(uint64_t address, const std::vector<uint8_t> &bytes) const {
   auto original = read(address, bytes.size());
   Descriptor fd(tracee_.pid(), O_RDWR);
+  size_t written = 0;
   try {
-    write_all(fd.fd, address, bytes);
+    write_all(fd.fd, address, bytes, written);
   } catch (...) {
+    // Restore only what changed; a refused write left the target intact.
+    original.resize(written);
     try {
-      write_all(fd.fd, address, original);
+      size_t restored = 0;
+      write_all(fd.fd, address, original, restored);
     } catch (...) {
       throw MemoryCorruption("memory rollback failed; session must terminate");
     }
     throw;
   }
+}
+void Memory::write_copy(pid_t child, uint64_t address, uint8_t byte) {
+  Descriptor fd(child, O_RDWR);
+  size_t written = 0;
+  write_all(fd.fd, address, {byte}, written);
 }
 } // namespace sdb
