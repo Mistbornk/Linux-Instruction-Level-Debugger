@@ -27,7 +27,7 @@ if(SDB_SANITIZERS)
 endif()
 
 add_library(sdb_core
-    src/breakpoint.cpp src/cli_options.cpp src/command.cpp src/command_input.cpp
+    src/blocking_output.cpp src/breakpoint.cpp src/cli_options.cpp src/command.cpp src/command_input.cpp
     src/debugger.cpp src/disassembler.cpp src/elf_image.cpp src/memory.cpp src/tracee.cpp)
 target_include_directories(sdb_core PUBLIC include "${CAPSTONE_INCLUDE_DIR}")
 target_link_libraries(sdb_core PUBLIC sdb_build_options "${CAPSTONE_LIBRARY}")

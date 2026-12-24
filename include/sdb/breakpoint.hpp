@@ -6,12 +6,17 @@ struct Breakpoint {
   unsigned id;
   uint8_t original;
   bool installed;
+  // The target replaced or unmapped the code; never touch the site again.
+  bool lost = false;
 };
 class BreakpointManager {
 public:
   explicit BreakpointManager(Memory &memory) : memory_(memory) {}
   void add(uint64_t address);
   void remove(unsigned id);
+  // Compare every site with the byte SDB left there. Call whenever the target
+  // has run; returns the IDs of breakpoints found lost since the last call.
+  std::vector<unsigned> refresh();
   void disable(uint64_t address);
   void enable(uint64_t address);
   bool installed(uint64_t address) const;
@@ -29,8 +34,6 @@ public:
   const std::map<uint64_t, Breakpoint> &all() const { return points_; }
 
 private:
-  // False once the target unmapped or replaced the code under a breakpoint.
-  bool intact(uint64_t address) const;
   Memory &memory_;
   std::map<uint64_t, Breakpoint> points_;
   unsigned next_id_ = 0;

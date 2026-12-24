@@ -27,7 +27,7 @@ class Regression(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix='sdb-practice-tests-')
         cls.root = Path(cls.temp.name)
         cls.targets = {}
-        for name in ['loop', 'patch', 'boundary']:
+        for name in ['loop', 'patch', 'boundary', 'rewrite', 'flags']:
             target = cls.root / name
             subprocess.run(['gcc', '-nostdlib', '-no-pie', '-g', str(FIXTURES / (name + '.S')),
                             '-o', str(target)], check=True)
@@ -41,7 +41,7 @@ class Regression(unittest.TestCase):
         subprocess.run(['gcc', '-O0', '-g', str(FIXTURES / 'input.c'),
                         '-o', str(target)], check=True)
         cls.targets['input'] = target
-        for case in range(1, 7):
+        for case in range(1, 8):
             target = cls.root / ('tasks' + str(case))
             subprocess.run(['gcc', '-O0', '-g', '-no-pie', '-pthread', '-DCASE=' + str(case),
                             str(FIXTURES / 'tasks.c'), '-o', str(target)], check=True)
@@ -275,6 +275,53 @@ class Regression(unittest.TestCase):
         self.assertIn('hit a breakpoint at 0x10000000', out)
         self.assertIn('no breakpoints', out)
         self.assertIn('MAPPED', out)
+
+    def test_rewritten_code_is_not_corrupted(self):
+        site = self.addr('rewrite', 'rewritten')
+        out = self.run_session(self.targets['rewrite'], [
+            'break ' + site, 'break ' + self.addr('rewrite', 'second_call'), 'cont', 'cont',
+            'info break', 'si', 'si', 'cont'])
+        self.assertIn('breakpoint 0 is inactive', out)
+        self.assertIn('0\t0x' + site + '\t(inactive)', out)
+        self.assertEqual(out.count('is inactive'), 1, out)
+        self.assertRegex(out, r'=>\s+' + site + r': 31 c0 ')
+        self.assertIn('exit status 2', out)
+
+    def test_breakpoint_can_be_set_again_on_rewritten_code(self):
+        site = self.addr('rewrite', 'rewritten')
+        out = self.run_session(self.targets['rewrite'], [
+            'break ' + site, 'break ' + self.addr('rewrite', 'second_call'), 'cont', 'cont',
+            'delete 0', 'break ' + site, 'cont', 'cont'])
+        self.assertEqual(out.count('hit a breakpoint at 0x' + site), 2, out)
+        self.assertIn('exit status 2', out)
+
+    def test_stepping_pushf_does_not_leak_the_trap_flag(self):
+        for commands in [['si'] * 5 + ['cont'],
+                         ['break ' + self.addr('flags', 'push_flags'),
+                          'break ' + self.addr('flags', 'push_flags16')] + ['cont'] * 3]:
+            with self.subTest(commands=commands):
+                out = self.run_session(self.targets['flags'], commands)
+                self.assertNotIn('signal', out)
+                self.assertIn('exit status 0', out)
+
+    def test_nonblocking_stdout_does_not_lose_output(self):
+        proc = subprocess.Popen([SDB, '--batch', '-', str(self.targets['tasks7'])],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        try:
+            proc.stdin.write('cont\ninfo reg\ncont\n')
+            proc.stdin.close()
+            proc.stdin = None
+            time.sleep(1)  # Keep the pipe full while SDB reports the stop.
+            output, _ = proc.communicate(timeout=20)
+        finally:
+            try: os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+            proc.wait()
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn('stopped by signal 10', output)
+        self.assertIn('$rip', output)
+        self.assertIn('exit status 0', output)
 
     def test_signal_from_library_constructor_does_not_abort_load(self):
         out = self.run_session(self.targets['constructor'], ['cont'])

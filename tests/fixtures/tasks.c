@@ -23,7 +23,15 @@ int main(void) {
     int status = 0;
     (void)status;
     setvbuf(stdout, NULL, _IONBF, 0);
-#if CASE == 1 /* fork: the child inherits a copy of every INT3. */
+#if CASE == 7 /* stdout is shared too; fill the pipe, then stop. */
+    char block[4096];
+    memset(block, 'x', sizeof(block));
+    signal(SIGUSR1, SIG_IGN);
+    fcntl(STDOUT_FILENO, F_SETFL, fcntl(STDOUT_FILENO, F_GETFL) | O_NONBLOCK);
+    while (write(STDOUT_FILENO, block, sizeof(block)) > 0)
+        ;
+    raise(SIGUSR1);
+#elif CASE == 1 /* fork: the child inherits a copy of every INT3. */
     pid_t child = fork();
     if (child == 0)
         _exit(work());

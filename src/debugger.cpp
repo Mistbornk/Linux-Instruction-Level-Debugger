@@ -66,6 +66,12 @@ Event Debugger::advance(Resume mode, int signal) {
   std::vector<uint64_t> suspended;
   Event event = tracee_.resume(mode, signal);
   for (;; event = tracee_.resume(mode)) {
+    if (tracee_.state() == State::Stopped && event.kind != Stop::Exec) {
+      for (unsigned id : points_.refresh())
+        std::cout << "** breakpoint " << id
+                  << " is inactive: the target replaced or unmapped its code; "
+                     "delete it to set a new one.\n";
+    }
     switch (event.kind) {
     case Stop::Fork:
       try {
@@ -105,6 +111,33 @@ Event Debugger::advance(Resume mode, int signal) {
     }
   }
 }
+Event Debugger::step(int signal) {
+  const auto before = tracee_.registers();
+  std::vector<uint8_t> code;
+  try {
+    code = memory_.code(before.rip, 3);
+  } catch (const std::runtime_error &) {
+    // RIP is not in executable memory; let the target take its own fault.
+  }
+  size_t length = 0;
+  while (length < code.size() &&
+         (code[length] == 0x66 || (code[length] & 0xf0) == 0x40))
+    ++length; // operand-size and REX prefixes
+  const bool pushes_flags = length < code.size() && code[length] == 0x9c;
+  const Event event = advance(Resume::Step, signal);
+  if (!pushes_flags || event.kind != Stop::Step)
+    return event;
+  // PUSHF saves the trap flag that PTRACE_SINGLESTEP set. A later POPF would
+  // load it again and raise SIGTRAP with no debugger step in progress.
+  const auto after = tracee_.registers();
+  constexpr uint64_t trap_flag = 0x100;
+  if (after.rip == before.rip + length + 1 && !(before.eflags & trap_flag)) {
+    auto saved = memory_.read(after.rsp + 1, 1);
+    saved[0] &= static_cast<uint8_t>(~(trap_flag >> 8));
+    memory_.write(after.rsp + 1, saved);
+  }
+  return event;
+}
 bool Debugger::at_syscall_instruction(uint64_t address) const {
   auto bytes = memory_.code(address, 2);
   points_.overlay(address, bytes);
@@ -129,13 +162,13 @@ void Debugger::run(Resume mode) {
           mode == Resume::Syscall &&
           (syscall_number_ || at_syscall_instruction(site));
       points_.disable(site);
-      event = advance(at_boundary ? Resume::Syscall : Resume::Step, signal);
+      event = at_boundary ? advance(Resume::Syscall, signal) : step(signal);
       if (tracee_.state() == State::Stopped && event.kind != Stop::Exec)
         points_.enable(site);
       if (mode != Resume::Step && event.kind == Stop::Step)
         event = advance(mode);
     } else
-      event = advance(mode, signal);
+      event = mode == Resume::Step ? step(signal) : advance(mode, signal);
     report(event);
   } catch (...) {
     // A failed resume/reinsertion cannot leave a half-displaced breakpoint.
@@ -271,7 +304,7 @@ bool Debugger::execute(const Command &command) {
           std::cout << "Num     Address\n";
           for (const auto &[address, point] : points_.all())
             std::cout << point.id << "\t0x" << std::hex << address << std::dec
-                      << '\n';
+                      << (point.lost ? "\t(inactive)\n" : "\n");
         }
       } else
         throw std::runtime_error("unknown info subcommand: " + args[0]);

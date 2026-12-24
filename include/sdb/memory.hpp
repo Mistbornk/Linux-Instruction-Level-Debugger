@@ -16,7 +16,6 @@ public:
   std::vector<Region> mappings() const;
   // Value of one /proc/<pid>/auxv entry supplied by the kernel at exec.
   uint64_t auxiliary(uint64_t type) const;
-  bool mapped(uint64_t address) const;
   void require_executable(uint64_t address, size_t size) const;
   std::vector<uint8_t> read(uint64_t address, size_t size) const;
   std::vector<uint8_t> code(uint64_t address, size_t maximum) const;
